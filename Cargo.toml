@@ -1,0 +1,12 @@
+[package]
+name = "uffd"
+description = "Ergonomic Rust interface to the Linux userfaultfd API, including write-protect and minor fault support."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Aijazbir2010/uffd"
+keywords = ["linux", "userfaultfd", "uffd", "memory", "virtual-memory"]
+categories = ["os::linux-apis", "memory-management", "api-bindings"]
+
+[dependencies]
+libc = "0.2"
