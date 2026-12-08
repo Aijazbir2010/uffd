@@ -20,7 +20,7 @@ Add `uffd` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-uffd = "0.1.0"
+uffd = "0.2.0"
 libc = "0.2"
 ```
 
