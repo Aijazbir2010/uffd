@@ -1,12 +1,13 @@
 use std::os::fd::AsRawFd;
 use std::ptr;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 use uffd::{
     AccessType, CopyMode, Error, Event, FeatureFlags, PagefaultKind, RegisterMode, UffdBuilder,
-    WriteprotectMode, ZeropageMode, ContinueMode, UffdMessageBuf
+    WriteprotectMode, ZeropageMode, ContinueMode
 };
 
 fn page_size() -> usize {
@@ -229,7 +230,7 @@ fn batch_read_events_and_unregister() {
     uffd.register_range(region, ps, RegisterMode::MISSING)
         .expect("register_range failed");
 
-    let mut msg_buf = UffdMessageBuf::new(16);
+    let mut msg_buf = [MaybeUninit::uninit(); 16];
     let collected: Vec<_> = uffd
         .read_events(&mut msg_buf)
         .expect("read_events failed")

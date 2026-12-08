@@ -379,6 +379,11 @@ impl Default for uffd_msg {
 
 pub const UFFD_MESSAGE_SIZE: usize = size_of::<uffd_msg>();
 
+/// Wrapper for raw `uffd_msg` struct that owns any kernel resources (like fork FDs).
+#[repr(transparent)]
+#[derive(Clone, Copy, Default)]
+pub struct UffdMessage(pub(crate) uffd_msg);
+
 // Open flags for userfaultfd(2)
 pub const UFFD_CLOEXEC: c_int = libc::O_CLOEXEC;
 pub const UFFD_NONBLOCK: c_int = libc::O_NONBLOCK;

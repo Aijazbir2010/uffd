@@ -3,13 +3,13 @@ use crate::raw;
 use crate::error::{Result, Error, Errno};
 use crate::bitflags::{FeatureFlags, IoctlFlags};
 
-use std::ffi::CString;
+use std::ffi::CStr;
 use std::os::fd::{OwnedFd, AsRawFd, FromRawFd};
 
 use libc::c_int;
 
-// `userfaultfd` device path
-const USERFAULTFD_DEVICE_PATH: &str = "/dev/userfaultfd";
+// `userfaultfd` device path (a NUL terminated C string)
+const USERFAULTFD_DEVICE_PATH: &CStr = c"/dev/userfaultfd";
 
 /// Used to create `userfaultfd` objects ([`Uffd`])
 pub struct UffdBuilder {
@@ -172,10 +172,12 @@ impl UffdBuilder {
     /// Creates a new `userfaultfd` object and returns an `OwnedFd` pointing to it.
     fn get_uffd(&self) -> Result<OwnedFd> {
         // Try `/dev/userfaultfd` method first
-        let path = CString::new(USERFAULTFD_DEVICE_PATH).unwrap();
         // SAFETY: `path` is a valid, NUL-terminated C string.
         let dev_fd = unsafe {
-            libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC)
+            libc::open(
+                USERFAULTFD_DEVICE_PATH.as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC
+            )
         };
 
         // Success

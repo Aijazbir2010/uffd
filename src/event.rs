@@ -101,13 +101,16 @@ pub enum Event {
 }
 
 impl Event {
-    /// Create an Event from a raw `uffd_msg` struct.
-    /// 
+    /// Create an [`Event`] from a raw `uffd_msg` struct.
+    ///
     /// # Safety
     ///
-    /// `uffd_msg` must be initialized by reading from a valid `userfaultfd` file descriptor,
-    /// ensuring `uffd_msg.event` accurately reflects the active field in `uffd_msg.arg`.
-    pub(crate) unsafe fn from_raw_uffd_msg(uffd_msg: raw::uffd_msg) -> Result<Event> {
+    /// - `uffd_msg` must be initialized by reading from a valid `userfaultfd` file descriptor,
+    ///   ensuring `uffd_msg.event` accurately reflects the active field in `uffd_msg.arg`.
+    /// - This function must be called at most once per kernel message so any owned file
+    ///   descriptor (such as `arg.fork.ufd` in `UFFD_EVENT_FORK`) is not duplicated.
+    #[inline]
+    pub(crate) unsafe fn from_raw_uffd_msg(uffd_msg: &raw::uffd_msg) -> Result<Event> {
         match uffd_msg.event {
             raw::UFFD_EVENT_PAGEFAULT => {
                 // SAFETY: The kernel populates `uffd_msg.arg.pagefault` whenever `uffd_msg.event`
@@ -115,21 +118,19 @@ impl Event {
                 // from the userfaultfd descriptor.
                 let pagefault = unsafe { uffd_msg.arg.pagefault };
 
-                // Find out the fault kind from `pagefault.flags`
-                let mut fault_kind = PagefaultKind::Missing;
-
+                // Find out the fault kind from `pagefault.flags`.
                 // These below three flags (`UFFD_PAGEFAULT_FLAG_WP`, `_FLAG_MINOR` and `_FLAG_RWP`)
                 // are mutually exclusive, which means only one of them will exist in `pagefault.flags`
                 // at a time and if all 3 doesn't exist, it would be a MISSING fault.
-                if pagefault.flags & raw::UFFD_PAGEFAULT_FLAG_WP != 0 {
-                    fault_kind = PagefaultKind::WriteProtected;
-                }
-                if pagefault.flags & raw::UFFD_PAGEFAULT_FLAG_MINOR != 0 {
-                    fault_kind = PagefaultKind::Minor;
-                }
-                if pagefault.flags & raw::UFFD_PAGEFAULT_FLAG_RWP != 0 {
-                    fault_kind = PagefaultKind::ReadWriteProtected;
-                }
+                let fault_kind = if pagefault.flags & raw::UFFD_PAGEFAULT_FLAG_WP != 0 {
+                    PagefaultKind::WriteProtected
+                } else if pagefault.flags & raw::UFFD_PAGEFAULT_FLAG_MINOR != 0 {
+                    PagefaultKind::Minor
+                } else if pagefault.flags & raw::UFFD_PAGEFAULT_FLAG_RWP != 0 {
+                    PagefaultKind::ReadWriteProtected
+                } else {
+                    PagefaultKind::Missing
+                };
 
                 // Find out the access type from `pagefault.flags`
                 let mut access_type = AccessType::Read;

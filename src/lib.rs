@@ -6,7 +6,7 @@ mod error;
 mod bitflags;
 
 // Re-exports
-pub use uffd::{Uffd, UffdMessageBuf};
+pub use uffd::{Uffd, EventIter};
 pub use builder::UffdBuilder;
 pub use event::{
     AccessType, PagefaultKind, Event,
@@ -18,13 +18,14 @@ pub use bitflags::{
     CopyMode, ZeropageMode, WriteprotectMode, ContinueMode,
     PoisonMode, RwprotectMode, MoveMode
 };
+pub use raw::UffdMessage;
 
 // Unit Tests
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::{offset_of, size_of};
-    use std::io;
+    use std::{io, mem::MaybeUninit};
 
     #[test]
     fn uapi_struct_layouts_match_linux_abi() {
@@ -67,7 +68,7 @@ mod tests {
         };
 
         // SAFETY: `msg` is initialized with `UFFD_EVENT_PAGEFAULT` and a valid `pagefault` union arm.
-        let ev = unsafe { Event::from_raw_uffd_msg(msg) }.expect("valid pagefault event");
+        let ev = unsafe { Event::from_raw_uffd_msg(&msg) }.expect("valid pagefault event");
         match ev {
             Event::Pagefault(payload) => {
                 assert_eq!(payload.fault_kind, PagefaultKind::WriteProtected);
@@ -92,7 +93,7 @@ mod tests {
         };
 
         // SAFETY: `UFFD_EVENT_UNMAP` uses the `remove` union arm per Linux UAPI.
-        let ev = unsafe { Event::from_raw_uffd_msg(unmap_msg) }.expect("valid unmap event");
+        let ev = unsafe { Event::from_raw_uffd_msg(&unmap_msg) }.expect("valid unmap event");
         match ev {
             Event::Unmap(payload) => {
                 assert_eq!(payload.start as u64, 0x1000_0000);
@@ -109,36 +110,11 @@ mod tests {
             ..raw::uffd_msg::default()
         };
         // SAFETY: `bad_msg` is a valid initialized `uffd_msg` with an intentional unknown event byte.
-        let err = unsafe { Event::from_raw_uffd_msg(bad_msg) }.unwrap_err();
+        let err = unsafe { Event::from_raw_uffd_msg(&bad_msg) }.unwrap_err();
         assert_eq!(err, Error::UnrecognizedEvent(0xFF));
 
         let io_err: io::Error = Error::UnsupportedFeatures(FeatureFlags::MOVE).into();
         assert_eq!(io_err.kind(), io::ErrorKind::Unsupported);
-    }
-
-    #[test]
-    #[should_panic(expected = "at-least 1")]
-    fn message_buf_zero_size_panics() {
-        let _ = UffdMessageBuf::new(0);
-    }
-
-    #[test]
-    fn builder_and_message_buf_defaults() {
-        let mut builder = UffdBuilder::new();
-        builder
-            .close_on_exec(false)
-            .non_blocking(true)
-            .user_mode_only(true)
-            .request_features(FeatureFlags::PAGEFAULT_FLAG_WP)
-            .request_features(FeatureFlags::MOVE)
-            .request_ioctls(IoctlFlags::COPY);
-
-        // Overwriting via set_requested_* should replace prior requests.
-        builder.set_requested_features(FeatureFlags::POISON);
-        builder.set_requested_ioctls(IoctlFlags::ZEROPAGE);
-
-        let default_buf = UffdMessageBuf::default();
-        assert_eq!(default_buf.0.len(), 128);
     }
 
     #[test]
@@ -149,7 +125,7 @@ mod tests {
             Err(e) => panic!("UffdBuilder::create failed: {e}"),
         };
 
-        let mut buf = UffdMessageBuf::new(8);
+        let mut buf = [MaybeUninit::uninit(); 8];
         let events: Vec<_> = uffd
             .read_events(&mut buf)
             .expect("non-blocking read_events should not fail when empty")

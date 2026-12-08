@@ -5,9 +5,10 @@ use crate::bitflags::{
 };
 use crate::error::{Errno, Error, Result};
 use crate::event::Event;
-use crate::raw;
+use crate::raw::{self, UffdMessage};
 
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::mem::MaybeUninit;
 
 use libc::c_void;
 
@@ -458,42 +459,27 @@ impl Uffd {
 
     /// Helper function for [`Self::read_event`] and [`Self::read_events`]. It reads from the
     /// `userfaultfd` file descriptor, converts the messages into [`Events`](Event) and returns
-    /// an iterator which yields [`Events`](Event). 
+    /// a custom iterator which yields [`Events`](Event). 
     fn read_events_helper<'b>(
-        &self, buf: &'b mut [raw::uffd_msg]
-    ) -> Result<impl Iterator<Item = Result<Event>> + 'b> {
-        // Convert `&mut [uffd_msg]` to `&mut [u8]`.
-        //
-        // SAFETY:
-        // - `buf` is a valid, exclusively borrowed mutable slice of initialized `uffd_msg` values,
-        //   so `buf.as_mut_ptr()` is non-null, properly aligned for `u8` (alignment 1), and valid
-        //   for reads and writes across the entire allocation.
-        // - `raw::uffd_msg` is a plain-old-data C struct (`#[repr(C)]`) with no Drop glue or
-        //   invalid bit patterns, so writing arbitrary bytes from `libc::read` into it cannot
-        //   violate type invariants.
-        // - `buf.len() * raw::UFFD_MESSAGE_SIZE` equals `std::mem::size_of_val(buf)`, which cannot
-        //   overflow `isize::MAX` because `buf` is already a valid Rust slice.
-        // - The returned `&mut [u8]` borrows `buf` mutably, preventing any aliasing access while
-        //   `raw_buf` is in use.
-        let raw_buf = unsafe {
-            std::slice::from_raw_parts_mut(
-                buf.as_mut_ptr() as *mut u8,
-                buf.len() * raw::UFFD_MESSAGE_SIZE
-            )
-        };
+        &self, buf: &'b mut [MaybeUninit<UffdMessage>]
+    ) -> Result<EventIter<'b>> {
+        // Get a pointer to the buffer and compute its length in bytes.
+        let raw_buf_ptr = buf.as_mut_ptr().cast::<u8>();
+        let raw_buf_len = buf.len() * raw::UFFD_MESSAGE_SIZE;
 
+        // Read loop
         let nread = loop {
             // Read from the `userfaultfd` descriptor (retry on `EINTR`).
             //
             // SAFETY:
             // - `self.fd` is an open, valid `userfaultfd` file descriptor owned by `self`.
-            // - `raw_buf` provides a valid, writable, non-null pointer for `raw_buf.len()` bytes.
-            // - `libc::read` will write at most `raw_buf.len()` bytes into the buffer.
+            // - `raw_buf_ptr` is a valid, writable, non-null pointer for `raw_buf_len` bytes.
+            // - `libc::read` will write at most `raw_buf_len` bytes into the buffer.
             let res = unsafe {
                 libc::read(
                     self.fd.as_raw_fd(),
-                    raw_buf.as_mut_ptr().cast::<c_void>(),
-                    raw_buf.len()
+                    raw_buf_ptr.cast::<c_void>(),
+                    raw_buf_len
                 )
             };
 
@@ -535,22 +521,17 @@ impl Uffd {
             }
         };
 
-        Ok(buf.iter().take(count).map(|msg| {
-            // SAFETY:
-            // - `msg` is one of the first `count` elements populated by a successful `libc::read`
-            //   from `self.fd`, which is a valid `userfaultfd` descriptor.
-            // - The Linux kernel guarantees each returned `uffd_msg` is fully initialized and that
-            //   `msg.event` matches the active union variant in `msg.arg`.
-            // - Each message in `0..count` is yielded once, so any owned resources (such as a child
-            //   fd in `UFFD_EVENT_FORK`) are not duplicated.
-            unsafe { Event::from_raw_uffd_msg(*msg) }
-        }))
+        Ok(EventIter {
+            buf,
+            index: 0,
+            count,
+        })
     }
 
     /// Read a single event from the `userfaultfd` object.
     pub fn read_event(&self) -> Result<Option<Event>> {
         // Create a buffer to hold one `uffd_msg`.
-        let mut msg_buf = [raw::uffd_msg::default(); 1];
+        let mut msg_buf = [MaybeUninit::uninit(); 1];
         // Read events into the buffer and get an iterator to it.
         let mut iter = self.read_events_helper(&mut msg_buf)?;
 
@@ -559,11 +540,20 @@ impl Uffd {
         iter.next().transpose()
     }
 
-    /// Read multiple events from the `userfaultfd` objects.
+    /// Reads pending events from the `userfaultfd` object into `buf` and returns
+    /// an iterator over the decoded [`Event`]s.
+    ///
+    /// # Buffer Reuse & Ownership
+    ///
+    /// `buf` is used purely as scratch storage. As the returned iterator yields events
+    /// (or is dropped), ownership of any kernel resources embedded in the raw messages
+    /// (such as child file descriptors in [`Event::Fork`]) is transferred or closed.
+    /// Do not attempt to inspect `buf` manually after calling this method; treat it as
+    /// uninitialized scratch space ready for the next `read_events` call.
     pub fn read_events<'b>(
-        &self, buf: &'b mut UffdMessageBuf
-    ) -> Result<impl Iterator<Item = Result<Event>> + 'b> {
-        self.read_events_helper(&mut buf.0)
+        &self, buf: &'b mut [MaybeUninit<UffdMessage>]
+    ) -> Result<EventIter<'b>> {
+        self.read_events_helper(buf)
     }
 }
 
@@ -580,25 +570,64 @@ impl AsRawFd for Uffd {
     }
 }
 
-/// Wrapper for a raw buffer containing `uffd_msg` structs.
-pub struct UffdMessageBuf(pub(crate) Vec<raw::uffd_msg>);
+/// A custom iterator struct returned from [`Uffd::read_events`].
+pub struct EventIter<'a> {
+    /// A buffer containing initialized [`UffdMessage`] instances after a successful
+    /// `read(2)` on a `userfaultfd` descriptor.
+    buf: &'a mut [MaybeUninit<UffdMessage>],
+    /// Index of the next element to be read.
+    index: usize,
+    /// Total number of initialized events in `buf`.
+    count: usize
+}
 
-impl UffdMessageBuf {
-    /// Creates a new [`UffdMessageBuf`] holding `size` elements.
-    /// 
-    /// # Panics
-    /// 
-    /// - Panics if `size` is `0` (zero).
-    /// - Panics if `size * UFFD_MESSAGE_SIZE` exceeds `isize::MAX`.
-    pub fn new(size: usize) -> Self {
-        assert!(size > 0, "UffdMessageBuf size must be at-least 1");
-        Self(vec![raw::uffd_msg::default(); size])
+impl Iterator for EventIter<'_> {
+    type Item = Result<Event>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.count {
+            return None;
+        }
+        let idx = self.index;
+        self.index += 1;
+
+        // SAFETY: `idx < self.count` was initialized by `libc::read`, and advancing
+        // `self.index` ensures this slot is read and consumed at most once.
+        let msg = unsafe { self.buf[idx].assume_init_ref() };
+
+        // SAFETY: `raw_msg` came from a valid `userfaultfd` descriptor, and advancing
+        // `self.index` guarantees each slot in `0..self.count` is converted at most once.
+        Some(unsafe { Event::from_raw_uffd_msg(&msg.0) })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.count - self.index;
+        (rem, Some(rem))
     }
 }
 
-impl Default for UffdMessageBuf {
-    fn default() -> Self {
-        // 128 Events = 4KB
-        Self::new(128)
+impl ExactSizeIterator for EventIter<'_> {}
+
+impl std::iter::FusedIterator for EventIter<'_> {}
+
+impl Drop for EventIter<'_> {
+    fn drop(&mut self) {
+        if self.index >= self.count {
+            return;
+        }
+
+        for slot in &mut self.buf[self.index..self.count] {
+            // SAFETY: `self.index..self.count` contains unread messages initialized by
+            // `libc::read` that will never be accessed again after `Drop`.
+            let raw = unsafe { slot.assume_init_ref().0 };
+            if raw.event == raw::UFFD_EVENT_FORK {
+                // SAFETY: `raw.event == UFFD_EVENT_FORK` guarantees `arg.fork.ufd` is active
+                // and holds an unconsumed child userfaultfd descriptor from the kernel.
+                unsafe {
+                    libc::close(raw.arg.fork.ufd as libc::c_int);
+                }
+            }
+        }
     }
 }
