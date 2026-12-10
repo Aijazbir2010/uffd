@@ -1,4 +1,8 @@
 # uffd
+[![crates](https://img.shields.io/crates/v/uffd.svg)](https://crates.io/crates/uffd)
+[![license](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/Aijazbir2010/uffd/blob/main/LICENSE-MIT)
+[![license](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/Aijazbir2010/uffd/blob/main/LICENSE-APACHE)
+[![docs.rs](https://docs.rs/uffd/badge.svg)](https://docs.rs/uffd/)
 
 An idiomatic, zero-`bindgen` Rust wrapper around Linux's `userfaultfd` subsystem built directly on `libc` and runtime `UFFDIO_API` feature negotiation.
 
